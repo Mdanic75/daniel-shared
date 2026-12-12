@@ -3,7 +3,7 @@
 import { computed, reactive, ref } from 'vue'
 
 const PR = { x: 15, y: 75, w: 115, h: 60 } // producer
-const T = { x: 170, y: 8, w: 210, h: 150 } // topic
+const T = { x: 170, y: 8, w: 250, h: 150 } // topic
 const row = (i: number) => ({ x: T.x + 8, y: T.y + 30 + i * 38, w: T.w - 16, h: 32 }) // partition rows
 const GROUP = { x: 528, y: 2, w: 194, h: 206 } // consumer group frame
 const slot = (i: number) => ({ x: 540, y: 28 + i * 45, w: 170, h: 40 }) // pod slots
@@ -30,16 +30,19 @@ const PALETTE = ['#e4572e', '#29335c', '#f3a712', '#2a9d8f', '#8e44ad', '#0077b6
 const MAX_LOG = 5
 type Cell = { offset: number, color: string }
 const logs = reactive<Cell[][]>([[], [], []])
-const counters = reactive([0, 0, 0])
+const counters = reactive([0, 0, 0]) // next offset to be written per partition
+const committed = reactive([0, 0, 0]) // the group's committed offset per partition
+const draining = [false, false, false]
 const n = ref(0)
 const pods = ref<{ id: number, count: number, dying?: boolean }[]>([{ id: 1, count: 0 }, { id: 2, count: 0 }])
+let nextId = 3
 const note = ref('')
 const demo = ref(false)
-let nextId = 3
 const assign = ref<(number | null)[]>([])
 const rebalancing = ref(false)
 const flash = reactive<Record<string, boolean>>({})
-const busy = ref(false)
+const busy = ref(false) // a scale up/down is running
+const sending = ref(false) // an event is on its way to the topic
 
 const assignFor = (ps: { id: number }[]) => [0, 1, 2].map(p => ps[p % ps.length].id)
 assign.value = assignFor(pods.value)
@@ -57,17 +60,39 @@ async function blink(k: string) {
   flash[k] = false
 }
 
+// the owner of a partition reads from the group's committed offset and commits after each event;
+// nothing is read while the group rebalances, so events pile up and are read afterwards
+async function drain(p: number) {
+  if (draining[p]) return
+  draining[p] = true
+  while (!rebalancing.value && assign.value[p] !== null && committed[p] < counters[p]) {
+    const id = assign.value[p]
+    const i = podIndex(id)
+    if (i < 0 || pods.value[i].dying) break
+    const off = committed[p]
+    await fly(mid(row(p)), mid(slot(i)), PALETTE[p])
+    if (rebalancing.value || assign.value[p] !== id) break // pod lost before the commit: read again later
+    committed[p] = off + 1
+    pods.value[podIndex(id)].count++
+    blink(`pod${id}`)
+  }
+  draining[p] = false
+}
+
 async function rebalance() {
   rebalancing.value = true
   assign.value = [null, null, null]
   await wait(1300)
   assign.value = assignFor(pods.value)
   rebalancing.value = false
-  // partitions visibly move to their (new) owners
+  ;[0, 1, 2].forEach(p => void drain(p))
+  // show the new assignment: highlight each partition and its new owner (no event dots, nothing is re-sent)
   await Promise.all(assign.value.map(async (o, p) => {
-    await wait(p * 200)
-    const i = podIndex(o)
-    if (i >= 0) await fly(mid(row(p)), mid(slot(i)), PALETTE[p])
+    await wait(p * 250)
+    flash[`row${p}`] = true
+    if (o !== null) blink(`pod${o}`)
+    await wait(600)
+    flash[`row${p}`] = false
   }))
 }
 
@@ -96,26 +121,9 @@ async function killPod() {
   busy.value = false
 }
 
-async function autoScale() {
-  if (busy.value || demo.value) return
-  demo.value = true
-  while (pods.value.length < MAX_PODS) {
-    await startPod()
-    await send()
-    await wait(500)
-  }
-  await wait(800)
-  while (pods.value.length > 1) {
-    await killPod()
-    await send()
-    await wait(500)
-  }
-  demo.value = false
-}
-
 async function send() {
-  if (busy.value) return
-  busy.value = true
+  if (sending.value) return
+  sending.value = true
   const p = n.value++ % 3
   const color = PALETTE[p]
   blink('PR')
@@ -123,20 +131,39 @@ async function send() {
   const offset = counters[p]++
   logs[p].push({ offset, color })
   if (logs[p].length > MAX_LOG) logs[p].shift()
-  const i = podIndex(assign.value[p])
-  if (i >= 0) {
-    const pod = pods.value[i]
-    await fly(mid(row(p)), mid(slot(i)), color)
-    pod.count++
-    blink(`pod${pod.id}`)
+  sending.value = false
+  void drain(p)
+}
+
+// scale up and down while events keep arriving, also during the rebalances
+async function autoScale() {
+  if (busy.value || demo.value) return
+  demo.value = true
+  const burst = async () => {
+    await wait(300)
+    await send()
+    await wait(200)
+    await send()
   }
-  busy.value = false
+  while (pods.value.length < MAX_PODS) {
+    await send()
+    await Promise.all([startPod(), burst()])
+    await wait(1500)
+  }
+  await wait(800)
+  while (pods.value.length > 1) {
+    await send()
+    await Promise.all([killPod(), burst()])
+    await wait(1500)
+  }
+  demo.value = false
 }
 
 function reset() {
-  if (busy.value) return
+  if (busy.value || sending.value || demo.value) return
   logs.forEach(l => l.splice(0))
   counters.fill(0)
+  committed.fill(0)
   n.value = 0
   pods.value = [{ id: 1, count: 0 }, { id: 2, count: 0 }]
   nextId = 3
@@ -161,7 +188,7 @@ function reset() {
 
       <button
         class="absolute bg-white border-2 rounded-lg cursor-pointer transition-transform hover:scale-105 active:scale-95 flex flex-col items-center justify-center"
-        :class="{ 'scale-110': flash.PR }" :style="box(PR)" @click="send"
+        :class="{ 'scale-110': flash.PR }" :style="box(PR)" :disabled="sending || demo" @click="send"
       >
         <span class="font-bold text-sm whitespace-nowrap flex items-center gap-1"><carbon-upload />Producer</span>
         <span class="text-xs opacity-60">click to send</span>
@@ -172,18 +199,20 @@ function reset() {
       </div>
 
       <div class="absolute bg-white border-2 rounded-lg" :style="box(T)">
-        <div class="font-bold text-sm whitespace-nowrap flex items-center gap-1 px-2 pt-1"><carbon-list-boxes />topic <code>orders</code></div>
+        <div class="font-bold text-sm whitespace-nowrap flex items-center gap-1 px-2 pt-1"><carbon-list-boxes />topic <code>orders</code><span class="ml-auto text-[10px] opacity-60 font-normal">group offset</span></div>
       </div>
-      <div v-for="p in 3" :key="p" class="absolute border rounded px-1 flex items-center gap-1" :style="box(row(p - 1))">
+      <div v-for="p in 3" :key="p" class="absolute border rounded px-1 flex items-center gap-1 transition-all" :style="{ ...box(row(p - 1)), borderColor: flash[`row${p - 1}`] ? '#2a9d8f' : undefined, boxShadow: flash[`row${p - 1}`] ? '0 0 0 2px #2a9d8f' : undefined }">
         <span class="text-xs font-mono opacity-60 w-5">p{{ p - 1 }}</span>
         <TransitionGroup name="kf-log" tag="div" class="relative flex gap-1">
           <div
             v-for="c in logs[p - 1]" :key="c.offset"
-            class="w-6 h-6 rounded text-xs text-white font-mono flex items-center justify-center shrink-0" :style="{ background: c.color }"
+            class="w-6 h-6 rounded text-xs text-white font-mono flex items-center justify-center shrink-0 transition-opacity"
+            :style="{ background: c.color, opacity: c.offset < committed[p - 1] ? 1 : 0.35, outline: c.offset < committed[p - 1] ? 'none' : '2px dashed #e07a00' }"
           >
             {{ c.offset }}
           </div>
         </TransitionGroup>
+        <span class="ml-auto text-[10px] font-mono font-bold" style="color: #2a9d8f">@{{ committed[p - 1] }}</span>
       </div>
 
       <div class="absolute text-xs font-mono text-center" :style="{ left: `${T.x}px`, top: '170px', width: `${T.w + 150}px`, color: rebalancing ? '#e07a00' : '#2a9d8f' }">
