@@ -1,6 +1,6 @@
 # Apache Kafka: event streaming fundamentals (Part 1)
 
-Slidev deck with clickable Vue diagrams. Live: https://mdanic75.github.io/daniel-shared/
+Slidev deck with clickable Vue diagrams. Live: https://mdanic75.github.io/daniel-shared/kafka-fundamentals/
 
 ```bash
 npm install
